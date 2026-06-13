@@ -1,4 +1,4 @@
-name: gensc-env
+name: gensc
 channels:
   - defaults
   - conda-forge

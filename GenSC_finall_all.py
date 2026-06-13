@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Project Name: GenSC: Generative Semantic Communication Systems Using BART-Like Model
-Author: Chun-Tse Hsu 
+Author: Chun-Tse Hsu
 Date: 2024-08-27
 Description: This script contains the implementation of the GenSC model, including model training, and evaluation.
 """
@@ -12,10 +12,10 @@ import math
 import pickle as pkl
 import time
 import json
+os.environ.setdefault("MPLBACKEND", "Agg")
 from random import *
 import pandas as pd
 import numpy as np
-from tqdm import tqdm
 import matplotlib.pyplot as plt
 
 from typing import Tuple, Any
@@ -28,12 +28,22 @@ from torch import nn, Tensor, device
 from torch.utils.data import Dataset
 from torch.utils.data import DataLoader
 
-from w3lib.html import remove_tags
-from nltk.translate.bleu_score import sentence_bleu
-from sentence_transformers import SentenceTransformer, util
+from channels import channel_fading, snr_to_noise
+from evaluation import evaluate_performance
+from ca_components import (
+    CHANNEL_TYPES,
+    ChannelStateEncoder,
+    ConditionalChannelDecoder,
+    FiLM,
+    adaptive_beam_size,
+    low_snr_loss_weight,
+    make_channel_state,
+)
+from experiment_utils import append_jsonl, save_eval_table, save_training_tables
 
 class Config():
     snr_noise_list=[0,3,6,9,12,15,18]
+    channel_list=list(CHANNEL_TYPES)
 
     in_features=16
     d_model=128
@@ -44,16 +54,16 @@ class Config():
     ffn_dim=512
     attention_heads=8
     activation_function="gelu"
-    
+
     dropout=0.1
     attention_dropout=0.1
     activation_dropout=0.1
     scale_embedding=False
-    
+
     bos_token_id=None
     pad_token_id=None
     eos_token_id=None
-    msk_token_id=None  
+    msk_token_id=None
 
 
 def _expand_mask(mask, dtype, tgt_len = None):
@@ -91,14 +101,14 @@ class LearnedPositionalEmbedding(nn.Embedding):
 class Attention(nn.Module):
     def __init__(self,  embed_dim,  num_heads, dropout = 0.1, is_decoder=False, bias=True):
         super().__init__()
-        
+
         self.embed_dim = embed_dim
         self.num_heads = num_heads
         self.dropout = dropout
         self.head_dim = embed_dim // num_heads
         self.scaling = self.head_dim ** -0.5
         self.is_decoder = is_decoder
-        
+
         if (self.head_dim * num_heads) != self.embed_dim:
             raise ValueError(
                 f"embed_dim must be divisible by num_heads (got `embed_dim`: {self.embed_dim}"
@@ -111,7 +121,7 @@ class Attention(nn.Module):
         self.out_proj = nn.Linear(embed_dim, embed_dim, bias=bias)
 
 
-        
+
     def _shape(self, tensor, seq_len, bsz):
         return tensor.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
 
@@ -123,7 +133,7 @@ class Attention(nn.Module):
         bsz, tgt_len, _ = hidden_states.size()
 
         query_states = self.q_proj(hidden_states) * self.scaling
-        
+
         if (
             is_cross_attention
             and past_key_value is not None
@@ -140,17 +150,17 @@ class Attention(nn.Module):
             key_states = torch.cat([past_key_value[0], key_states], dim=2)
             value_states = torch.cat([past_key_value[1], value_states], dim=2)
         else:
-            
+
             key_states = self._shape(self.k_proj(hidden_states), -1, bsz)
             value_states = self._shape(self.v_proj(hidden_states), -1, bsz)
 
         if self.is_decoder:
-        
+
             past_key_value = (key_states, value_states)
 
         proj_shape = (bsz * self.num_heads, -1, self.head_dim)
         query_states = self._shape(query_states, tgt_len, bsz).view(*proj_shape)
-        
+
         key_states = key_states.reshape(*proj_shape)
         value_states = value_states.reshape(*proj_shape)
 
@@ -169,9 +179,9 @@ class Attention(nn.Module):
                     f"Attention mask should be of size {(bsz, 1, tgt_len, src_len)}, but is {attention_mask.size()}"
                 )
             attn_weights = attn_weights.view(bsz, self.num_heads, tgt_len, src_len) + attention_mask
-            
+
             attn_weights = attn_weights.view(bsz * self.num_heads, tgt_len, src_len)
-            
+
 
         attn_weights = nn.functional.softmax(attn_weights, dim=-1)
 
@@ -193,12 +203,12 @@ class Attention(nn.Module):
 
 
         return attn_output, past_key_value
-    
+
 class EncoderLayer(nn.Module):
     def __init__(self, config):
         super().__init__()
 
-        self.embed_dim = config.d_model        
+        self.embed_dim = config.d_model
         self.self_attn = Attention(
             embed_dim=self.embed_dim,
             num_heads=config.attention_heads,
@@ -209,20 +219,20 @@ class EncoderLayer(nn.Module):
         self.activation_fn = F.gelu
         self.activation_dropout = config.activation_dropout
         self.fc1 = nn.Linear(self.embed_dim, config.ffn_dim)
-        self.fc2 = nn.Linear(config.ffn_dim, self.embed_dim)        
+        self.fc2 = nn.Linear(config.ffn_dim, self.embed_dim)
         self.input_layer_norm = nn.LayerNorm(self.embed_dim)
         self.final_layer_norm = nn.LayerNorm(self.embed_dim)
 
     def forward(self, hidden_states, attention_mask):
 
-        residual = hidden_states  
+        residual = hidden_states
         hidden_states, _  = self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
         )
-        
+
         hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
-        
+
         hidden_states = residual + hidden_states
         hidden_states = self.self_attn_layer_norm(hidden_states)
 
@@ -254,21 +264,21 @@ class DecoderLayer(nn.Module):
         self.fc2 = nn.Linear(config.ffn_dim, self.embed_dim)
         self.input_layer_norm = nn.LayerNorm(self.embed_dim)
         self.encoder_attn_layer_norm = nn.LayerNorm(self.embed_dim)
-        self.self_attn_layer_norm = nn.LayerNorm(self.embed_dim) 
+        self.self_attn_layer_norm = nn.LayerNorm(self.embed_dim)
         self.final_layer_norm = nn.LayerNorm(self.embed_dim)
         self.dropout = config.dropout
         self.activation_fn = F.gelu
-        self.activation_dropout = config.activation_dropout   
+        self.activation_dropout = config.activation_dropout
 
-    def forward(self, 
-        hidden_states, 
-        attention_mask=None, 
-        encoder_hidden_states=None, 
-        encoder_attention_mask=None, 
+    def forward(self,
+        hidden_states,
+        attention_mask=None,
+        encoder_hidden_states=None,
+        encoder_attention_mask=None,
         past_key_value=None,
         ):
-    
-        residual = hidden_states       
+
+        residual = hidden_states
 
         self_attn_past_key_value = past_key_value[:2] if past_key_value is not None else None
         hidden_states, present_key_value = self.self_attn(
@@ -283,7 +293,7 @@ class DecoderLayer(nn.Module):
         cross_attn_present_key_value = None
 
         if encoder_hidden_states is not None:
-            residual = hidden_states            
+            residual = hidden_states
 
             cross_attn_past_key_value = past_key_value[-2:] if past_key_value is not None else None
             hidden_states, cross_attn_present_key_value = self.encoder_attn(
@@ -309,7 +319,7 @@ class DecoderLayer(nn.Module):
         outputs = (hidden_states,)
 
         return outputs
-    
+
 class Encoder(nn.Module):
     def __init__(self, config, embed_tokens = None):
         super(Encoder, self).__init__()
@@ -323,10 +333,10 @@ class Encoder(nn.Module):
         self.learn_embed_positions = LearnedPositionalEmbedding(config.max_position_embeddings, config.d_model)
         self.layers = nn.ModuleList([EncoderLayer(config) for _ in range(config.num_layers)])
         self.layernorm_embedding = nn.LayerNorm(config.d_model)
-        
+
 
     def forward(self, input_ids, attention_mask,  head_mask=None, inputs_embeds=None):
-        
+
         if input_ids is not None and inputs_embeds is not None:
             raise ValueError("You cannot specify both input_ids and inputs_embeds at the same time")
         elif input_ids is not None:
@@ -341,9 +351,9 @@ class Encoder(nn.Module):
             inputs_embeds = self.embed_tokens(input_ids) * self.embed_scale
 
 
-        learning = self.learn_embed_positions(input).to(inputs_embeds.device)      
-           
-        hidden_states = inputs_embeds + learning 
+        learning = self.learn_embed_positions(input).to(inputs_embeds.device)
+
+        hidden_states = inputs_embeds + learning
         hidden_states = self.layernorm_embedding(hidden_states)
 
         hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
@@ -368,7 +378,7 @@ class Encoder(nn.Module):
 
 
         return hidden_states
-              
+
 
 class Decoder(nn.Module):
     def __init__(self, config, embed_tokens=None):
@@ -401,8 +411,8 @@ class Decoder(nn.Module):
             )
 
         return combined_attention_mask
-    
-    def forward(self, 
+
+    def forward(self,
         input_ids=None,
         attention_mask=None,
         encoder_hidden_states=None,
@@ -410,7 +420,7 @@ class Decoder(nn.Module):
         past_key_values = None,
         inputs_embeds = None):
 
- 
+
         if input_ids is not None and inputs_embeds is not None:
             raise ValueError("You cannot specify both decoder_input_ids and decoder_inputs_embeds at the same time")
         elif input_ids is not None:
@@ -443,7 +453,7 @@ class Decoder(nn.Module):
         hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
         for idx, decoder_layer in enumerate(self.layers):
-            
+
             past_key_value = past_key_values[idx] if past_key_values is not None else None
 
             layer_outputs = decoder_layer(
@@ -453,14 +463,14 @@ class Decoder(nn.Module):
                     encoder_attention_mask=encoder_attention_mask,
                     past_key_value=past_key_value,
                 )
-            hidden_states = layer_outputs[0]  
-       
+            hidden_states = layer_outputs[0]
+
         return hidden_states
 
 
 class LoadDataset(Dataset):
     def __init__(self, args, name='train'):
-        
+
         with open(args.data_path + '{}_data.pkl'.format(name), 'rb') as f:
             self.data = pkl.load(f)
 
@@ -486,16 +496,29 @@ def loss_function(logits, trg_real, padding_idx, Loss_Func):
     loss = Loss_Func(pred, trg)
     mask = (trg != padding_idx).type_as(loss.data)
     loss *= mask
-    
+
     return loss.mean()
 
 
+def build_channel_embedding(model, src, channel, snr, use_channel_state):
+    if not use_channel_state:
+        return None
+    channel_state = make_channel_state(channel, snr, src.size(0), src.device)
+    return model.channel_state_encoder(channel_state)
 
-def valid_step(model, src, fading_noise, pad, Loss_Func, channel):
-    
-    trg_inp = src[:, :-1] 
-    trg_real = src[:, 1:]    
-    
+
+def decode_channel_features(model, fading_signal, channel_embedding=None):
+    if channel_embedding is None:
+        return model.channel_decoder(fading_signal)
+    rx = model.channel_decoder(fading_signal, channel_embedding)
+    return model.semantic_film(rx, channel_embedding)
+
+
+def valid_step(model, src, snr, pad, Loss_Func, channel, use_channel_state):
+
+    trg_inp = src[:, :-1]
+    trg_real = src[:, 1:]
+
     src_padding_mask, trg_padding_mask = create_masks(src, trg_inp, pad)
 
     encoder_input = src
@@ -503,67 +526,71 @@ def valid_step(model, src, fading_noise, pad, Loss_Func, channel):
     Tx = model.encoder(
         input_ids=encoder_input,
         attention_mask=src_padding_mask,
-        )   
+        )
 
+    channel_embedding = build_channel_embedding(model, src, channel, snr, use_channel_state)
     channel_enc_inp = model.channel_encoder(Tx)
-    fading_signal = channel_Fading(channel_enc_inp, fading_noise, channel) 
-    Rx = model.channel_decoder(fading_signal)  
+    fading_signal = channel_fading(channel_enc_inp, snr_to_noise(snr), channel)
+    Rx = decode_channel_features(model, fading_signal, channel_embedding)
     dec_output = model.decoder(
-            input_ids=trg_inp, 
-            encoder_hidden_states=Rx, 
-            attention_mask=trg_padding_mask, 
+            input_ids=trg_inp,
+            encoder_hidden_states=Rx,
+            attention_mask=trg_padding_mask,
             encoder_attention_mask=src_padding_mask,
             )
 
     logits = model.lm_head(dec_output)
-    logits = logits + model.final_logits_bias.to(logits.device)      
+    logits = logits + model.final_logits_bias.to(logits.device)
 
     loss = loss_function(logits, trg_real, pad, Loss_Func)
-    
+
     return loss.item()
 
 def create_masks(input_ids, target_ids, pad_token):
 
-    encoder_attention_mask = input_ids.ne(pad_token) 
-    decoder_attention_mask = target_ids.ne(pad_token) 
+    encoder_attention_mask = input_ids.ne(pad_token)
+    decoder_attention_mask = target_ids.ne(pad_token)
     return encoder_attention_mask.to(device), decoder_attention_mask.to(device)
 
-def train_step(model, src, fading_noise, pad, Loss_Func, channel, opt):
+def train_step(model, src, snr, pad, Loss_Func, channel, opt, use_channel_state, use_low_snr_weight):
 
     opt.zero_grad()
 
-    trg_inp = src[:, :-1] 
+    trg_inp = src[:, :-1]
     trg_real = src[:, 1:]
 
     src_padding_mask, trg_padding_mask = create_masks(src, trg_inp, pad)
-        
+
     encoder_input = src
-      
+
     Tx = model.encoder(
         input_ids=encoder_input,
         attention_mask=src_padding_mask,
-        )   
+        )
 
 
+    channel_embedding = build_channel_embedding(model, src, channel, snr, use_channel_state)
     channel_enc_inp = model.channel_encoder(Tx)
-    fading_signal = channel_Fading(channel_enc_inp, fading_noise, channel) 
-    Rx = model.channel_decoder(fading_signal)    
+    fading_signal = channel_fading(channel_enc_inp, snr_to_noise(snr), channel)
+    Rx = decode_channel_features(model, fading_signal, channel_embedding)
     dec_output = model.decoder(
-            input_ids=trg_inp, 
-            encoder_hidden_states=Rx, 
-            attention_mask=trg_padding_mask, 
+            input_ids=trg_inp,
+            encoder_hidden_states=Rx,
+            attention_mask=trg_padding_mask,
             encoder_attention_mask=src_padding_mask,
             )
 
     logits = model.lm_head(dec_output)
-    logits = logits + model.final_logits_bias.to(logits.device) 
+    logits = logits + model.final_logits_bias.to(logits.device)
 
-    loss = loss_function(logits.contiguous().view(-1, logits.size(-1)), 
-                    trg_real.contiguous().view(-1), 
-                    pad, 
-                    Loss_Func) 
+    loss = loss_function(logits.contiguous().view(-1, logits.size(-1)),
+                    trg_real.contiguous().view(-1),
+                    pad,
+                    Loss_Func)
+    if use_low_snr_weight:
+        loss = loss * low_snr_loss_weight(snr)
 
-    
+
     loss.backward()
     opt.step()
 
@@ -574,110 +601,85 @@ def train_step(model, src, fading_noise, pad, Loss_Func, channel, opt):
 def valid_loop(args, config, model, test_data, Loss_Func):
 
     model.eval()
-    test_iterator = DataLoader(test_data, batch_size=args.batch_size, num_workers=os.cpu_count(), pin_memory=True, collate_fn=collate_data) 
+    test_iterator = DataLoader(
+        test_data,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        pin_memory=device.type == "cuda",
+        persistent_workers=args.num_workers > 0,
+        collate_fn=collate_data,
+    )
 
     Total_loss = [0 for _ in range(len(config.snr_noise_list))]
 
-    with torch.no_grad():       
+    with torch.no_grad():
         for sents in test_iterator:
-            sents = sents.to(device)
-            for idx, snr in enumerate(config.snr_noise_list):       
-                loss = valid_step(model, sents, SNR_to_noise(snr), config.pad_token_id, Loss_Func, args.channel)          
+            sents = sents.to(device, non_blocking=device.type == "cuda")
+            for idx, snr in enumerate(config.snr_noise_list):
+                loss = valid_step(
+                    model,
+                    sents,
+                    snr,
+                    config.pad_token_id,
+                    Loss_Func,
+                    args.channel,
+                    args.model_variant in ["channel_aware", "ca"],
+                )
                 Total_loss[idx] += loss/len(test_iterator)
 
-    return Total_loss 
+    return Total_loss
 
-def train_loop(args, config, model, train_data, Loss_Func, opt):    
+def train_loop(args, config, model, train_data, Loss_Func, opt):
 
     model.train()
-    train_iterator = DataLoader(train_data, batch_size=args.batch_size, num_workers=os.cpu_count(), pin_memory=True, collate_fn=collate_data, shuffle=True)    
+    train_iterator = DataLoader(
+        train_data,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        pin_memory=device.type == "cuda",
+        persistent_workers=args.num_workers > 0,
+        collate_fn=collate_data,
+        shuffle=True,
+    )
 
     Total_loss = 0
 
-    for sents in train_iterator:
-        sents = sents.to(device)
-        noise_std = uniform(0.0, 1.0)
-        loss = train_step(model, sents, noise_std, config.pad_token_id, Loss_Func, args.channel, opt) 
- 
+    batch_records = []
+    for batch_idx, sents in enumerate(train_iterator):
+        sents = sents.to(device, non_blocking=device.type == "cuda")
+        if args.model_variant in ["multi", "channel_aware", "ca"]:
+            channel = choice(config.channel_list)
+            snr = choice(config.snr_noise_list)
+        else:
+            channel = args.channel
+            snr = choice(config.snr_noise_list)
+        loss = train_step(
+            model,
+            sents,
+            snr,
+            config.pad_token_id,
+            Loss_Func,
+            channel,
+            opt,
+            args.model_variant in ["channel_aware", "ca"],
+            args.model_variant == "ca",
+        )
+
         Total_loss += loss / len(train_iterator)
-    
-    return Total_loss
+        batch_records.append({"batch": batch_idx, "channel": channel, "snr": snr, "loss": loss})
 
-
-class Channels():
-    def Pass(self, Tx_sig):
-        return Tx_sig
-
-    def AWGN(self, Tx_sig, n_var):
-        Rx_sig = Tx_sig + torch.normal(0, n_var, size=Tx_sig.shape).to(device)
-        return Rx_sig
-
-    def Rayleigh(self, Tx_sig, n_var):
-
-        shape = Tx_sig.shape
-        H_real = torch.normal(0, math.sqrt(1/2), size=[1]).to(device)
-        H_imag = torch.normal(0, math.sqrt(1/2), size=[1]).to(device)
-        H = torch.Tensor([[H_real, -H_imag], [H_imag, H_real]]).to(device)
-        Tx_sig = torch.matmul(Tx_sig.view(shape[0], -1, 2), H)
-        Rx_sig = self.AWGN(Tx_sig, n_var)  
-        # Channel estimation
-        Rx_sig = torch.matmul(Rx_sig, torch.inverse(H)).view(shape)
-
-        return Rx_sig
-        
-    def Rician(self, Tx_sig, n_var, K=1):
-        shape = Tx_sig.shape
-        mean = math.sqrt(K / (K + 1))
-        std = math.sqrt(1 / (K + 1))
-        H_real = torch.normal(mean, std, size=[1]).to(device)
-        H_imag = torch.normal(mean, std, size=[1]).to(device)
-        H = torch.Tensor([[H_real, -H_imag], [H_imag, H_real]]).to(device)
-        Tx_sig = torch.matmul(Tx_sig.view(shape[0], -1, 2), H)
-        Rx_sig = self.AWGN(Tx_sig, n_var)
-        # Channel estimation
-        Rx_sig = torch.matmul(Rx_sig, torch.inverse(H)).view(shape)
-
-        return Rx_sig
-
-def PowerNormalize(x):
-    
-    x_square = torch.mul(x, x)
-    power = torch.mean(x_square).sqrt()
-    if power > 1:
-        x = torch.div(x, power)
-    
-    return x
-
-def channel_Fading(Tx_sig, n_var, channel='Rayleigh'):
-
-    channels = Channels()
-    
-    Tx_sig = PowerNormalize(Tx_sig)
-
-    if channel == 'Pass':
-        Rx_sig = channels.Pass(Tx_sig)
-    elif channel == 'AWGN':
-        Rx_sig = channels.AWGN(Tx_sig, n_var)
-    elif channel == 'Rayleigh':
-        Rx_sig = channels.Rayleigh(Tx_sig, n_var)
-    elif channel == 'Rician':
-        Rx_sig = channels.Rician(Tx_sig, n_var)
-    else:
-        raise ValueError("Please choose from AWGN, Rayleigh, and Rician")
-    
-    return Rx_sig
-
+    return Total_loss, batch_records
 
 
 class ChannelDecoder(nn.Module):
     def __init__(self, in_features, size1, size2):
         super(ChannelDecoder, self).__init__()
-        
+
         self.linear1 = nn.Linear(in_features, size1)
         self.linear2 = nn.Linear(size1, size2)
-        self.linear3 = nn.Linear(size2, size1)        
+        self.linear3 = nn.Linear(size2, size1)
         self.layernorm = nn.LayerNorm(size1, eps=1e-6)
-        
+
     def forward(self, x):
         x1 = self.linear1(x)
         x2 = F.relu(x1)
@@ -688,157 +690,144 @@ class ChannelDecoder(nn.Module):
 
         return output
 
-def SNR_to_noise(snr):
-    snr_v = 10 ** (snr / 10)
-    noise_std = 1 / np.sqrt(2 * snr_v)
-    return noise_std
-
-
 class GenSC(nn.Module):
     def __init__(self, config):
-        super(GenSC, self).__init__()           
+        super(GenSC, self).__init__()
 
         self.shared = nn.Embedding(config.vocab_size, config.d_model, config.pad_token_id)
         self.encoder = Encoder(config, self.shared )
         self.channel_encoder = nn.Sequential(nn.Linear(config.d_model, 256), nn.ReLU(inplace=True), nn.Linear(256, 16))
-        self.channel_decoder = ChannelDecoder(16, config.d_model, 512) 
-        self.decoder = Decoder(config, self.shared) 
-        self.lm_head = nn.Linear(config.d_model, self.shared .num_embeddings, bias=False)  
+        self.channel_decoder = ChannelDecoder(16, config.d_model, 512)
+        self.decoder = Decoder(config, self.shared)
+        self.lm_head = nn.Linear(config.d_model, self.shared .num_embeddings, bias=False)
         self.register_buffer("final_logits_bias", torch.zeros((1, self.shared.num_embeddings)))
-         
 
 
-def greedy_decode(model, src, fading_noise, pad, start_symbol, channel):
+class CAGenSC(nn.Module):
+    def __init__(self, config):
+        super(CAGenSC, self).__init__()
 
-    src_padding_mask = src.ne(pad) 
+        self.shared = nn.Embedding(config.vocab_size, config.d_model, config.pad_token_id)
+        self.encoder = Encoder(config, self.shared)
+        self.channel_state_encoder = ChannelStateEncoder(
+            state_dim=len(CHANNEL_TYPES) + 1,
+            embed_dim=config.d_model,
+            hidden_dim=config.d_model,
+        )
+        self.channel_encoder = nn.Sequential(nn.Linear(config.d_model, 256), nn.ReLU(inplace=True), nn.Linear(256, 16))
+        self.channel_decoder = ConditionalChannelDecoder(16, config.d_model, 512, config.d_model)
+        self.semantic_film = FiLM(config.d_model, config.d_model)
+        self.decoder = Decoder(config, self.shared)
+        self.lm_head = nn.Linear(config.d_model, self.shared.num_embeddings, bias=False)
+        self.register_buffer("final_logits_bias", torch.zeros((1, self.shared.num_embeddings)))
+
+
+def build_model(config, model_variant):
+    if model_variant in ["channel_aware", "ca"]:
+        return CAGenSC(config)
+    return GenSC(config)
+
+
+
+def greedy_decode(model, src, fading_noise, pad, start_symbol, channel, snr=None, beam_size=1, eos_token=None):
+
+    src_padding_mask = src.ne(pad)
 
     Tx = model.encoder(
         input_ids=src,
         attention_mask=src_padding_mask,
     )
-    
+
+    channel_embedding = build_channel_embedding(model, src, channel, snr or 0, hasattr(model, "channel_state_encoder"))
     channel_enc_inp = model.channel_encoder(Tx)
-    fading_signal = channel_Fading(channel_enc_inp, fading_noise, channel) 
-    channel_dec_output = model.channel_decoder(fading_signal)
-        
+    fading_signal = channel_fading(channel_enc_inp, fading_noise, channel)
+    channel_dec_output = decode_channel_features(model, fading_signal, channel_embedding)
+
     outputs = torch.ones(src.size(0), 1).fill_(start_symbol).type_as(src.data)
     _, max_len = src.size()
+    finished = torch.zeros(src.size(0), dtype=torch.bool, device=src.device)
     for i in range(max_len-1):
         trg_padding_mask = outputs.ne(pad)
         dec_output = model.decoder(
-            input_ids=outputs, 
-            encoder_hidden_states=channel_dec_output, 
-            attention_mask=trg_padding_mask, 
+            input_ids=outputs,
+            encoder_hidden_states=channel_dec_output,
+            attention_mask=trg_padding_mask,
             encoder_attention_mask=src_padding_mask,)
         logits = model.lm_head(dec_output)
         logits = logits + model.final_logits_bias.to(logits.device)
         _, next_word = torch.max(logits[: ,-1:, :], dim=-1)
+        if eos_token is not None:
+            next_word = torch.where(finished.unsqueeze(1), torch.full_like(next_word, eos_token), next_word)
+            finished |= next_word.squeeze(1).eq(eos_token)
         outputs = torch.cat([outputs, next_word], dim=1)
+        if eos_token is not None and finished.all():
+            remaining = max_len - outputs.size(1)
+            if remaining > 0:
+                eos_pad = torch.full((src.size(0), remaining), eos_token, device=src.device, dtype=src.dtype)
+                outputs = torch.cat([outputs, eos_pad], dim=1)
+            break
 
     return outputs[:,1:]
 
 
-def performance(args, SNR, model, test_iter, chl):
+def beam_decode(model, src, fading_noise, pad, start_symbol, channel, snr=None, beam_size=3, eos_token=None):
+    if beam_size <= 1:
+        return greedy_decode(model, src, fading_noise, pad, start_symbol, channel, snr=snr, beam_size=1, eos_token=eos_token)
 
-    cos_model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2').to(device)
-    bleu_score_1gram = BleuScore(1,0,0,0)
-    testdata = DataLoader(test_iter, batch_size=args.batch_size, num_workers=os.cpu_count(), pin_memory=True, collate_fn=collate_data)
-    StoT = SeqtoText(vocab, Config.eos_token_id)
-    bleu, sim = [], []    
+    outputs = []
+    for row in src:
+        row = row.unsqueeze(0)
+        src_padding_mask = row.ne(pad)
+        Tx = model.encoder(input_ids=row, attention_mask=src_padding_mask)
+        channel_embedding = build_channel_embedding(
+            model,
+            row,
+            channel,
+            snr or 0,
+            hasattr(model, "channel_state_encoder"),
+        )
+        channel_enc_inp = model.channel_encoder(Tx)
+        fading_signal = channel_fading(channel_enc_inp, fading_noise, channel)
+        channel_dec_output = decode_channel_features(model, fading_signal, channel_embedding)
 
-    model.eval()
-    with torch.no_grad():
-        for epoch in range(len(SNR)):
-            Tx_word, Rx_word = [], []            
-            save_infor = ""
-            for snr in tqdm(SNR, desc=f'SNR {chl} - {epoch+1}/{len(SNR)}', total=len(SNR)):
-                input_word, word, target_word = [], [], []   
-                for iters, sents in enumerate(testdata):
-                    sents = sents.to(device)
-                    target = sents[:,1:]
-                    encoder_input = sents
-                    out = greedy_decode(model, encoder_input, SNR_to_noise(snr), Config.pad_token_id, Config.bos_token_id, chl)
-
-                    sentences = out.cpu().numpy().tolist()
-                    prediction_string = list(map(StoT.sequence_to_text, sentences))
-                    word = word + prediction_string
-
-                    target_sent = target.cpu().numpy().tolist()
-                    result_string = list(map(StoT.sequence_to_text, target_sent))
-                    target_word = target_word + result_string
-
-                    if snr in [0, 9, 18] and iters in [0, len(testdata)//2, len(testdata)-1]:                        
-                        collect_items = [0, len(prediction_string)//2 , len(prediction_string)-1] 
-                        save_infor += f'{snr} - {iters}\n'                       
-                        for col_item in collect_items:                       
-                            save_infor += 'Predic : ' + prediction_string[col_item] + '\n'
-                            save_infor += 'Target : ' + result_string[col_item] + '\n'
-
-                Tx_word.append(word)
-                Rx_word.append(target_word)
-
-            with open(args.output + f'Text{epoch}.txt', 'w') as info:
-                info.write(save_infor)
-
-            bleu_scores, simi_scores = [], []            
-
-            for sent1, sent2 in zip(Tx_word, Rx_word):
-                
-                bleu_scores.append(bleu_score_1gram.compute_blue_score(sent1, sent2)) 
-                cs_sc = []
-                for s1, s2 in zip(sent1, sent2):
-                  sw1 = remove_tags(s1)
-                  sw2 = remove_tags(s2)
-                  embedding_1= cos_model.encode(sw1, convert_to_tensor=True)
-                  embedding_2 = cos_model.encode(sw2, convert_to_tensor=True)
-                  cs_sc.extend(util.pytorch_cos_sim(embedding_1, embedding_2).cpu().numpy().tolist()[0])
-                simi_scores.append(cs_sc)
-
-            bleu_score = np.mean(np.array(bleu_scores), axis=1)
-            simi_score = np.mean(np.array(simi_scores), axis=1)
-            print(f"BELU SCORE ({epoch+1}) : ", ' '.join(['{:.4f}'.format(x) for x in bleu_score]))
-            print(f"SIMI SCORE ({epoch+1}) : ", ' '.join(['{:.4f}'.format(x) for x in simi_score]))
-            bleu.append(bleu_score)
-            sim.append(simi_score)
-
-    return np.mean(np.array(bleu), axis=0), np.mean(np.array(sim), axis=0)
-
-class BleuScore():
-    def __init__(self, w1, w2, w3, w4):
-        self.w1 = w1 # 1-gram weights
-        self.w2 = w2 # 2-grams weights
-        self.w3 = w3 # 3-grams weights
-        self.w4 = w4 # 4-grams weights
-    
-    def adjust_weights(self):
-        weights = (self.w1, self.w2, self.w3, self.w4)
-        return tuple(w for w in weights if w != 0.0)
-
-    def compute_blue_score(self, real, predicted):
-        adjust_weights = self.adjust_weights()
-        score = []
-        for (sent1, sent2) in zip(real, predicted):
-            sent1 = remove_tags(sent1).split()
-            sent2 = remove_tags(sent2).split()
-            score.append(sentence_bleu([sent1], sent2, weights=adjust_weights))
-
-        return score
-
-class SeqtoText:
-    def __init__(self, vocb_dictionary, eos_token):
-        self.reverse_word_map = dict(zip(vocb_dictionary.values(), vocb_dictionary.keys()))
-        self.eos_token = eos_token
-        
-    def sequence_to_text(self, list_of_indices):
-        words = []
-        for idx in list_of_indices:
-            if idx == self.eos_token:
+        beams = [(torch.ones(1, 1, device=row.device, dtype=row.dtype).fill_(start_symbol), 0.0, False)]
+        _, max_len = row.size()
+        for _ in range(max_len - 1):
+            candidates = []
+            if all(done for _, _, done in beams):
                 break
-            else:
-                word = self.reverse_word_map.get(idx)
-                words.append(word)
-    
-        return ' '.join(words)
+            for tokens, score, done in beams:
+                if done:
+                    candidates.append((tokens, score, done))
+                    continue
+                trg_padding_mask = tokens.ne(pad)
+                dec_output = model.decoder(
+                    input_ids=tokens,
+                    encoder_hidden_states=channel_dec_output,
+                    attention_mask=trg_padding_mask,
+                    encoder_attention_mask=src_padding_mask,
+                )
+                logits = model.lm_head(dec_output) + model.final_logits_bias.to(row.device)
+                log_probs = F.log_softmax(logits[:, -1, :], dim=-1)
+                top_scores, top_tokens = torch.topk(log_probs, beam_size, dim=-1)
+                for idx in range(beam_size):
+                    next_token = top_tokens[:, idx:idx + 1]
+                    is_done = eos_token is not None and next_token.item() == eos_token
+                    candidates.append((torch.cat([tokens, next_token], dim=1), score + top_scores[0, idx].item(), is_done))
+            beams = sorted(candidates, key=lambda item: item[1], reverse=True)[:beam_size]
+        best = beams[0][0]
+        if best.size(1) < max_len:
+            fill_token = eos_token if eos_token is not None else pad
+            pad_tail = torch.full((1, max_len - best.size(1)), fill_token, device=row.device, dtype=row.dtype)
+            best = torch.cat([best, pad_tail], dim=1)
+        outputs.append(best[:, 1:max_len])
+
+    return torch.cat(outputs, dim=0)
+
+
+def adaptive_decode(model, src, fading_noise, pad, start_symbol, channel, snr=None, beam_size=None, eos_token=None):
+    selected_beam = beam_size or adaptive_beam_size(channel, snr or 0)
+    return beam_decode(model, src, fading_noise, pad, start_symbol, channel, snr=snr, beam_size=selected_beam, eos_token=eos_token)
 
 
 def collate_data(batch):
@@ -850,7 +839,7 @@ def collate_data(batch):
 
     for i, sent in enumerate(sort_by_len):
         length = len(sent)
-        sents[i, :length] = sent 
+        sents[i, :length] = sent
 
     return  torch.from_numpy(sents)
 
@@ -861,31 +850,53 @@ def main(Config):
         parser = argparse.ArgumentParser(description="Model Training Arguments")
         parser.add_argument('--batch_size', type=int, default=128, help="Batch size for training")
         parser.add_argument('--channel', type=str, default='Rayleigh', help="Channel type")
-        parser.add_argument('--early_stop', type=int, default=15, help="Early stopping criteria")
+        parser.add_argument('--model_variant', type=str, default='original',
+                            choices=['original', 'multi', 'channel_aware', 'ca'],
+                            help="original, multi-channel baseline, channel-aware, or full CA-GenSC")
+        parser.add_argument('--decode_strategy', type=str, default='greedy',
+                            choices=['greedy', 'beam3', 'beam5', 'adaptive'],
+                            help="Decoder used during evaluation")
+        parser.add_argument('--epochs', type=int, default=50, help="Number of training epochs")
+        parser.add_argument('--num_workers', type=int, default=min(4, os.cpu_count() or 1), help="DataLoader worker count")
+        parser.add_argument('--eval_text_batch_size', type=int, default=128, help="SentenceTransformer encode batch size")
+        parser.add_argument('--eval_max_samples', type=int, default=0,
+                            help="Max total evaluation samples per SNR. Use 0 for the full test set.")
+        parser.add_argument('--eval_max_batches', type=int, default=0,
+                            help="Max evaluation batches per SNR. Use 0 for full test set.")
+        parser.add_argument('--eval_max_samples_per_batch', type=int, default=0,
+                            help="Max samples kept from each evaluation batch. Use 0 for all samples.")
+        parser.add_argument('--skip_semantic_similarity', action='store_true',
+                            help="Skip SentenceTransformer semantic similarity for the fastest smoke evaluation.")
+        parser.add_argument('--skip_final_eval', action='store_true',
+                            help="Skip the final BLEU/similarity evaluation after training.")
+        parser.add_argument('--early_stop', type=int, default=None, help="Deprecated; fixed-epoch training uses --epochs")
         parser.add_argument('--checkpoint_path', type=str, default=os.path.join(os.getcwd(), 'pretrained_model/'), help="Path to save checkpoint")
-        parser.add_argument('--checkpoint_name', type=str, default='checkpoint.pth', help="Checkpoint file name")
+        parser.add_argument('--checkpoint_name', type=str, default=None, help="Checkpoint file name")
         parser.add_argument('--data_path', type=str, default=os.path.join(os.getcwd(), 'dataset/'), help="Dataset path")
         parser.add_argument('--output', type=str, default=os.path.join(os.getcwd(), 'output/'), help="Output path")
-    
+        parser.add_argument('--eval_only', action='store_true', help="Skip training and run evaluation from checkpoint")
+
         return parser.parse_args()
-    
+
     args = get_args()
-    
+    if args.checkpoint_name is None:
+        args.checkpoint_name = "checkpoint.pth" if args.model_variant == "original" else f"{args.model_variant}_checkpoint.pth"
+
     if not os.path.exists(args.checkpoint_path):
         os.makedirs(args.checkpoint_path)
     if not os.path.exists(args.output):
         os.makedirs(args.output)
-    
+
     train_data = LoadDataset(args, 'train')
     test_data = LoadDataset(args, 'test')
-    
+
     vocab = json.load(open(args.data_path + 'vocab.json', 'r'))
     Config.vocab_size = len(vocab)
     Config.bos_token_id = vocab["<start>"]
-    Config.pad_token_id = vocab['<pad>'] 
+    Config.pad_token_id = vocab['<pad>']
     Config.eos_token_id = vocab['<end>']
     Config.msk_token_id = vocab['<mask>']
-    
+
     print("trian max lenght :", max(map(lambda x: len(x), train_data.data)),"test max lenght :", max(map(lambda x: len(x), test_data.data)))
     print("Vab sizes : ", Config.vocab_size, '-', True if len(vocab) == Config.vocab_size else False)
     print("BOS token : ", Config.bos_token_id, '-', True if vocab['<start>'] == Config.bos_token_id else False)
@@ -893,106 +904,155 @@ def main(Config):
     print("EOS token : ", Config.eos_token_id, '-', True if vocab['<end>'] == Config.eos_token_id else False)
     print("MSK token : ", Config.msk_token_id, '-', True if vocab['<mask>'] == Config.msk_token_id else False)
     print("Fading Channel : ", args.channel)
-    
-    model = GenSC(Config).to(device) 
+    print("Model Variant : ", args.model_variant)
+    print("Decode Strategy : ", args.decode_strategy)
+    print("Eval max samples per SNR : ", "all" if args.eval_max_samples <= 0 else args.eval_max_samples)
+    print("Eval max batches per SNR : ", "all" if args.eval_max_batches <= 0 else args.eval_max_batches)
+    print("Eval max samples per batch : ", "all" if args.eval_max_samples_per_batch <= 0 else args.eval_max_samples_per_batch)
+    print("Skip semantic similarity : ", args.skip_semantic_similarity)
+    print("Skip final evaluation : ", args.skip_final_eval)
+    print("Device : ", device)
+
+    model = build_model(Config, args.model_variant).to(device)
     pytorch_total_params = sum(p.numel() for p in model.parameters())
-    
+
+    pretrain_model_path = os.path.join(args.checkpoint_path, args.checkpoint_name)
     try :
-        pretrain_model_path = os.path.join(args.checkpoint_path, args.checkpoint_name)
-        model.load_state_dict(torch.load(pretrain_model_path, weights_only=True))
+        model.load_state_dict(torch.load(pretrain_model_path, map_location=device, weights_only=True))
         info = f'Use pre-train model'
-    
-    except:
-        initNetParams(model)  
+
+    except Exception:
+        if args.eval_only:
+            raise
+        initNetParams(model)
         info = f'Model init Net Params'
-    
+
     print(f'{info} with {args.channel} fading channel with parameters {pytorch_total_params}')
-    
+
     Loss_Func = nn.CrossEntropyLoss(reduction = 'none')
     optimizer = torch.optim.AdamW(model.parameters(),1e-4, betas=(0.9, 0.99), eps=1e-8, weight_decay = 1e-4)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min',factor=0.75, patience=5)
-    
-    temp, save_target = 0, [float('inf') for _ in range(len(Config.snr_noise_list))]
+
+    save_target = [float('inf') for _ in range(len(Config.snr_noise_list))]
     train_list, test_list = [], []
-    epoch = 0
+    train_records, val_records = [], []
     start_time = time.time()
-    
-    while temp < args.early_stop:
-        epoch += 1
-        save_model = False
-        train_loss = train_loop(args, Config, model, train_data, Loss_Func, optimizer)
-        valid_loss = valid_loop(args, Config, model, test_data, Loss_Func)
-        train_list.append(train_loss)        
-        test_list.append(valid_loss)            
-            
-        if sum(valid_loss) < sum(save_target) and valid_loss[-1] < save_target[-1]:
-            
-            temp = 0  
-            save_model = True      
-    
-            for idx, value in enumerate(save_target):
-                save_target[idx] = valid_loss[idx]
-    
-            with open(args.checkpoint_path + args.checkpoint_name , 'wb') as f:
-                torch.save(model.state_dict(), f)
-                    
-        else:
-            temp += 1    
-            scheduler.step(valid_loss[-1])              
-    
-        print('Epoch {} - {} times'.format(epoch + 1, temp) + (" ( Model saving ... ) " if save_model else ""))
-        print('Valida loss :',' '.join(['{:.4f}'.format(x) for x in valid_loss]))
-        print('Saving loss :',' '.join(['{:.4f}'.format(x) for x in save_target]))
-            
-    end_time = time.time()     
+
+    if args.eval_only:
+        print("Eval only: skip training and evaluate the checkpoint.")
+    else:
+        for epoch in range(1, args.epochs + 1):
+            save_model = False
+            train_loss, batch_records = train_loop(args, Config, model, train_data, Loss_Func, optimizer)
+            valid_loss = valid_loop(args, Config, model, test_data, Loss_Func)
+            train_list.append(train_loss)
+            test_list.append(valid_loss)
+            train_records.append({"epoch": epoch, "loss": train_loss})
+            for item in batch_records:
+                item["epoch"] = epoch
+                append_jsonl(os.path.join(args.output, "batch_train_log.jsonl"), item)
+            for snr, loss_value in zip(Config.snr_noise_list, valid_loss):
+                val_records.append({"epoch": epoch, "channel": args.channel, "snr": snr, "loss": loss_value})
+            save_training_tables(args.output, train_records, val_records)
+
+            if sum(valid_loss) < sum(save_target) and valid_loss[-1] < save_target[-1]:
+
+                save_model = True
+
+                for idx, value in enumerate(save_target):
+                    save_target[idx] = valid_loss[idx]
+
+                with open(os.path.join(args.checkpoint_path, args.checkpoint_name), 'wb') as f:
+                    torch.save(model.state_dict(), f)
+
+            else:
+                scheduler.step(valid_loss[-1])
+
+            print('Epoch {}/{}'.format(epoch, args.epochs) + (" ( Model saving ... ) " if save_model else ""))
+            print('Valida loss :',' '.join(['{:.4f}'.format(x) for x in valid_loss]))
+            print('Saving loss :',' '.join(['{:.4f}'.format(x) for x in save_target]))
+
+    end_time = time.time()
     elapsed_time = end_time - start_time
     hours = int(elapsed_time // 3600)
     minutes = int((elapsed_time % 3600) // 60)
-    seconds = int(elapsed_time % 60)   
-    
-    plt.plot(range(1,len(train_list)+1), train_list)
-    plt.plot(range(1,len(test_list)+1), test_list, linestyle="--")
-    plt.legend(['Train Loss',"Valid Loss"])
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.title(f'Training Loss')
-    plt.savefig(args.output+f'Lossimg')
-    plt.clf() 
-    
-    os.environ["TOKENIZERS_PARALLELISM"] = "false"           
-    model.load_state_dict(torch.load(os.path.join(args.checkpoint_path, args.checkpoint_name), weights_only=True)) 
-    bleu_score ,similar_score = performance(args, Config.snr_noise_list, model, test_data, args.channel)
+    seconds = int(elapsed_time % 60)
+
+    if train_list and test_list:
+        plt.plot(range(1,len(train_list)+1), train_list)
+        plt.plot(range(1,len(test_list)+1), test_list, linestyle="--")
+        plt.legend(['Train Loss',"Valid Loss"])
+        plt.xlabel('Epoch')
+        plt.ylabel('Loss')
+        plt.title(f'Training Loss')
+        plt.savefig(os.path.join(args.output, 'Lossimg.png'), dpi=200)
+        plt.clf()
+
+    if args.skip_final_eval:
+        print("Skip final evaluation: checkpoint and training logs have been saved.")
+        return
+
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    model.load_state_dict(torch.load(os.path.join(args.checkpoint_path, args.checkpoint_name), map_location=device, weights_only=True))
+    if args.decode_strategy == "adaptive":
+        decode_fn = adaptive_decode
+    elif args.decode_strategy == "beam3":
+        decode_fn = lambda *fn_args, **fn_kwargs: beam_decode(*fn_args, beam_size=3, **fn_kwargs)
+    elif args.decode_strategy == "beam5":
+        decode_fn = lambda *fn_args, **fn_kwargs: beam_decode(*fn_args, beam_size=5, **fn_kwargs)
+    else:
+        decode_fn = greedy_decode
+
+    bleu_score, similar_score, decode_times = evaluate_performance(
+        args,
+        Config.snr_noise_list,
+        model,
+        test_data,
+        args.channel,
+        vocab,
+        Config,
+        device,
+        collate_data,
+        decode_fn,
+        snr_to_noise,
+    )
+    save_eval_table(args.output, args.channel, Config.snr_noise_list, bleu_score, similar_score, args.decode_strategy, decode_times)
     print(f'bleu_score',' '.join(['{:.4f}'.format(x) for x in bleu_score]))
-    print(f'simi_score',' '.join(['{:.4f}'.format(x) for x in similar_score]))   
-    
-    plt.plot(list(range(len(bleu_score.tolist()))), bleu_score.tolist(), marker='o') 
+    print(f'simi_score',' '.join(['{:.4f}'.format(x) for x in similar_score]))
+
+    plt.plot(list(range(len(bleu_score.tolist()))), bleu_score.tolist(), marker='o')
     plt.xlabel('SNR')
     plt.ylabel('BleuScore')
     plt.xticks(list(range(len(bleu_score.tolist()))), Config.snr_noise_list)
     plt.yticks(np.linspace(0,1,11))
     plt.title(f'BleuScore')
-    plt.savefig(args.output+f'BleuScore_img')
+    plt.savefig(os.path.join(args.output, 'BleuScore_img.png'), dpi=200)
     plt.clf()
-    
-    plt.plot(list(range(len(similar_score.tolist()))), similar_score.tolist(), marker='o') 
+
+    plt.plot(list(range(len(similar_score.tolist()))), similar_score.tolist(), marker='o')
     plt.xlabel('SNR')
     plt.ylabel('SimilarScore')
-    plt.xticks(list(range(len(similar_score.tolist()))), Config.snr_noise_list) 
+    plt.xticks(list(range(len(similar_score.tolist()))), Config.snr_noise_list)
     plt.yticks(np.linspace(0,1,11))
     plt.title(f'SimilarScore')
-    plt.savefig(args.output+f'SimilarScore_img')
+    plt.savefig(os.path.join(args.output, 'SimilarScore_img.png'), dpi=200)
     plt.clf()
-    
+
     bleu_score_dict = {}
     bleu_score_dict['Channel'] = args.channel
     bleu_score_dict['BleuScore'] = bleu_score.tolist()
     bleu_score_dict['SimilarScore'] = similar_score.tolist()
-    bleu_score_dict['Total_params'] = pytorch_total_params  
+    bleu_score_dict['DecodeStrategy'] = args.decode_strategy
+    bleu_score_dict['ModelVariant'] = args.model_variant
+    bleu_score_dict['EvalMaxSamples'] = args.eval_max_samples
+    bleu_score_dict['EvalMaxBatches'] = args.eval_max_batches
+    bleu_score_dict['EvalMaxSamplesPerBatch'] = args.eval_max_samples_per_batch
+    bleu_score_dict['SkipSemanticSimilarity'] = args.skip_semantic_similarity
+    bleu_score_dict['Total_params'] = pytorch_total_params
     bleu_score_dict['TrainingTime'] = f"{hours} hrs, {minutes} mins, {seconds} secs"
-    
+
     df = pd.DataFrame.from_dict(bleu_score_dict, orient='index')
-    df.to_csv(args.output+f'summary.csv')
+    df.to_csv(os.path.join(args.output, 'summary.csv'))
 
 if __name__ =="__main__":
     main(Config)
-

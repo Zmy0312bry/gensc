@@ -1,0 +1,22 @@
+channel,snr,bleu,semantic_similarity,decoder,avg_decode_time_sec,partial,run_dir,method
+Rician,0,0.779148364309185,0.7846464514732361,adaptive,18.128772716522217,True,runs/main_comparison/ca_Rician,Full CA-GenSC
+Rician,3,0.8647460322047386,0.8562617897987366,adaptive,17.936301517486573,True,runs/main_comparison/ca_Rician,Full CA-GenSC
+Rician,6,0.9247367786958186,0.9069457650184632,adaptive,10.432310457229612,True,runs/main_comparison/ca_Rician,Full CA-GenSC
+Rician,0,0.779148364309185,0.7846464514732361,adaptive,18.128772716522217,,runs/main_comparison/ca_Rician,Full CA-GenSC
+Rician,3,0.8647460322047386,0.8562617897987366,adaptive,17.936301517486573,,runs/main_comparison/ca_Rician,Full CA-GenSC
+Rician,6,0.9247367786958186,0.9069457650184632,adaptive,10.432310457229612,,runs/main_comparison/ca_Rician,Full CA-GenSC
+Rician,0,0.9239485546413851,0.896555483341217,greedy,2.029209239142282,,runs/main_comparison/original_Rician,Original GenSC
+Rician,3,0.9450538430443076,0.9133582711219788,greedy,1.2773029123033797,,runs/main_comparison/original_Rician,Original GenSC
+Rician,6,0.8413260845577897,0.833733320236206,greedy,1.3422861780439104,,runs/main_comparison/original_Rician,Original GenSC
+Rayleigh,0,0.6756929623694465,0.6878228783607483,greedy,2.326048851013184,,runs/main_comparison/original_Rayleigh,Original GenSC
+Rayleigh,3,0.7166329494593563,0.7259742617607117,greedy,1.2842230115618023,,runs/main_comparison/original_Rayleigh,Original GenSC
+Rayleigh,6,0.81385160061481,0.8045603632926941,greedy,1.2911241735730852,,runs/main_comparison/original_Rayleigh,Original GenSC
+AWGN,0,0.7930814216080794,0.7985979914665222,adaptive,63.36246527944292,,runs/main_comparison/ca_AWGN,Full CA-GenSC
+AWGN,3,0.9284852518692684,0.9061239361763,adaptive,65.78177520206997,,runs/main_comparison/ca_AWGN,Full CA-GenSC
+AWGN,6,0.9628557939953024,0.9382169246673584,adaptive,38.21616853986468,,runs/main_comparison/ca_AWGN,Full CA-GenSC
+AWGN,0,0.888637014110599,0.862464427947998,greedy,3.5830682686397006,,runs/main_comparison/original_AWGN,Original GenSC
+AWGN,3,0.9532366079856204,0.9237983226776124,greedy,1.1131040709359306,,runs/main_comparison/original_AWGN,Original GenSC
+AWGN,6,0.9635639037715648,0.9336997270584106,greedy,1.101742948804583,,runs/main_comparison/original_AWGN,Original GenSC
+Rayleigh,0,0.6247639728344656,0.6531274318695068,adaptive,59.86632582119533,,runs/main_comparison/ca_Rayleigh,Full CA-GenSC
+Rayleigh,3,0.7526672892529968,0.7623223662376404,adaptive,61.84066867828369,,runs/main_comparison/ca_Rayleigh,Full CA-GenSC
+Rayleigh,6,0.842794301954148,0.8387109041213989,adaptive,63.23129888943264,,runs/main_comparison/ca_Rayleigh,Full CA-GenSC

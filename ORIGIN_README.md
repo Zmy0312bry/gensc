@@ -50,6 +50,27 @@ conda env create -f environment.yml
 python GenSC_finall_all.py
 ```
 
+# CA-GenSC extension
+
+This workspace also includes a channel-adaptive redesign based on `update.md`.
+
+- Experiment guide: `docs/EXPERIMENT_GUIDE.md`
+- Architecture notes: `docs/CA_GENSC_ARCHITECTURE.md`
+- Step-by-step scripts: `experiments/`
+
+Example:
+
+```bash
+conda activate gensc
+python GenSC_finall_all.py --model_variant ca --decode_strategy adaptive
+```
+
+Sampled evaluation example:
+
+```bash
+EVAL_MAX_SAMPLES=800 bash experiments/02_eval_main_comparison.sh
+```
+
 # Citation
 
 Please cite this paper if you want to use it in your work
